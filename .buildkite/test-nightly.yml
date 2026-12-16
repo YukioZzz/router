@@ -353,6 +353,8 @@ steps:
         if: build.source == "schedule" && build.env("NIGHTLY") == "1"
         timeout_in_minutes: 450
         mirror_hardwares: mi300_2
+        # The smoke targets device 0 and uses a fixed artifact directory.
+        resources: {nodes: 1, gpus_per_node: 1, exclusive: true}
         command: |
           bash -euo pipefail <<'BASH'
           EVIDENCE_DIR=/workdir/target/ci-logs/kv-aware-rocm
