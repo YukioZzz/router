@@ -117,6 +117,7 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
+    moriio_peer: List[str] = dataclasses.field(default_factory=list)
 
     @staticmethod
     def add_cli_args(
@@ -331,6 +332,13 @@ class RouterArgs:
             default=[],
             metavar="PREFILL=DECODE[,DECODE...]",
             help="Explicit pairs for a mixed P/D pool.",
+        )
+        parser.add_argument(
+            f"--{prefix}moriio-peer",
+            action="append",
+            default=[],
+            metavar="URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP",
+            help="MoRI-IO peer metadata (MODE is READ or WRITE) for each static Prefill and Decode URL.",
         )
         # PD-specific arguments
         parser.add_argument(

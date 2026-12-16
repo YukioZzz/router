@@ -65,6 +65,7 @@ struct Router {
     mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
+    moriio_peer: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -247,6 +248,7 @@ impl Router {
             epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
+            moriio_peers: self.moriio_peer.clone(),
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
@@ -424,7 +426,8 @@ impl Router {
         prefix_preparation_timeout_ms = 1000,
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
-        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        moriio_peer = vec![]
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -512,6 +515,7 @@ impl Router {
         listen_backlog: u32,
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
+        moriio_peer: Vec<String>,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -560,6 +564,7 @@ impl Router {
             mooncake_store_events,
             kv_event_topic,
             pd_pair,
+            moriio_peer,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,
