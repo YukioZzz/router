@@ -122,6 +122,18 @@ pub struct RouterConfig {
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+    /// Prefill session pin. Unset is off and never inherits [`Self::session_affinity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity: Option<SessionAffinityMode>,
+    /// Decode session pin. Unset inherits [`Self::session_affinity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity: Option<SessionAffinityMode>,
+    /// Idle seconds for the prefill pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity_ttl_secs: Option<u64>,
+    /// Idle seconds for the decode pin. Unset inherits [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate
     /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
     /// cache-aware and KV-aware selection. A worker that has not answered by
@@ -1477,6 +1489,10 @@ impl Default for RouterConfig {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2390,6 +2406,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2468,6 +2488,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2542,6 +2566,10 @@ mod tests {
             kv_aware_session_affinity_ttl_secs: None,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,

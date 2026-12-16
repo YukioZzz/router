@@ -1302,6 +1302,31 @@ impl VllmPDRouter {
         Some(AffinityKey::from_identity(identity, model_scope))
     }
 
+    /// Pin keys for the stage session module. Resolved only while a stage pin is on.
+    fn stage_session_keys(
+        &self,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        model_id: Option<&str>,
+    ) -> Option<super::router::SessionKeys> {
+        if !self.policy_registry.prefill_session_affinity().is_enabled()
+            && !self.policy_registry.decode_session_affinity().is_enabled()
+        {
+            return None;
+        }
+        let identity = crate::request_identity::resolve_affinity_identity(
+            headers,
+            crate::request_identity::IdentityFields::from_body(request),
+        )
+        .ok()
+        .flatten()?;
+        Some(super::router::SessionKeys::new(
+            &identity,
+            model_id.unwrap_or(""),
+            headers,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn admit_pair(
         &self,
@@ -1436,6 +1461,7 @@ impl VllmPDRouter {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        let session_keys = self.stage_session_keys(headers, request, model_id);
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -1444,6 +1470,9 @@ impl VllmPDRouter {
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
+            session_keys: session_keys.as_ref(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
             prefill_cache: prefill_cache.as_ref(),
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
@@ -1630,11 +1659,16 @@ impl VllmPDRouter {
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        let decode_affinity = self.policy_registry.decode_session_affinity();
+        let session_keys = self.stage_session_keys(headers, request, input.model_id.as_deref());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
+            session_keys: session_keys.as_ref(),
+            prefill_session_affinity: None,
+            decode_session_affinity: Some(decode_affinity.as_ref()),
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -1980,6 +2014,10 @@ impl VllmPDRouter {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
+        // Program turns do not use the stage pin. Discovery builds a new worker
+        // object every turn, and a pin belongs to one registration: a worker
+        // removed and added again at the same URL is a new instance. Native
+        // P/D keeps the registered worker, which is what the pin holds.
         // Discovery builds a new worker object every turn, so its local load
         // counter starts at zero. Sample the shared prefill occupancy that
         // `admit_bound` already charges, and hand the policy that view. Static
