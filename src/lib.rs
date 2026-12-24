@@ -60,6 +60,10 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefill_session_affinity: Option<config::SessionAffinityMode>,
+    decode_session_affinity: Option<config::SessionAffinityMode>,
+    prefill_session_affinity_ttl_secs: Option<u64>,
+    decode_session_affinity_ttl_secs: Option<u64>,
     prefix_preparation_timeout_ms: u64,
     pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
@@ -72,6 +76,7 @@ struct Router {
     mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
+    moriio_peer: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -256,6 +261,7 @@ impl Router {
             epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
+            moriio_peers: self.moriio_peer.clone(),
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
@@ -302,6 +308,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity,
+            decode_session_affinity: self.decode_session_affinity,
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -443,7 +453,12 @@ impl Router {
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
-        allow_plaintext_grpc_worker_auth = false
+        allow_plaintext_grpc_worker_auth = false,
+        prefill_session_affinity = None,
+        decode_session_affinity = None,
+        prefill_session_affinity_ttl_secs = None,
+        decode_session_affinity_ttl_secs = None,
+        moriio_peer = vec![]
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -538,19 +553,29 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        prefill_session_affinity: Option<String>,
+        decode_session_affinity: Option<String>,
+        prefill_session_affinity_ttl_secs: Option<u64>,
+        decode_session_affinity_ttl_secs: Option<u64>,
+        moriio_peer: Vec<String>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let session_affinity = match session_affinity.as_str() {
-            "off" => config::SessionAffinityMode::Off,
-            "hard" => config::SessionAffinityMode::Hard,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
-                )))
-            }
+        let parse_session_affinity = |field: &str, value: &str| match value {
+            "off" => Ok(config::SessionAffinityMode::Off),
+            "hard" => Ok(config::SessionAffinityMode::Hard),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 'off' or 'hard', got {other:?}"
+            ))),
         };
+        let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
+        let prefill_session_affinity = prefill_session_affinity
+            .map(|value| parse_session_affinity("prefill_session_affinity", &value))
+            .transpose()?;
+        let decode_session_affinity = decode_session_affinity
+            .map(|value| parse_session_affinity("decode_session_affinity", &value))
+            .transpose()?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -578,6 +603,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            prefill_session_affinity,
+            decode_session_affinity,
+            prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
             pd_prefill_bypass: PdPrefillBypassConfig {
                 max_tokens: pd_bypass_d_max_tokens
@@ -599,6 +628,7 @@ impl Router {
             mooncake_store_events,
             kv_event_topic,
             pd_pair,
+            moriio_peer,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,

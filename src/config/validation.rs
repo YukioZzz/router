@@ -29,14 +29,29 @@ impl ConfigValidator {
                 });
             }
         }
-        if config.session_affinity == SessionAffinityMode::Hard
-            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "session_affinity_ttl_secs".to_string(),
-                value: config.session_affinity_ttl_secs.to_string(),
-                reason: "Must be between 1 and 31536000 seconds".to_string(),
-            });
+        let require_pin_ttl = |mode: SessionAffinityMode, ttl: u64, field: &str| {
+            if mode != SessionAffinityMode::Off && !(1..=31_536_000).contains(&ttl) {
+                Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: ttl.to_string(),
+                    reason: "Must be between 1 and 31536000 seconds".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        require_pin_ttl(
+            config.session_affinity,
+            config.session_affinity_ttl_secs,
+            "session_affinity_ttl_secs",
+        )?;
+        // Outside P/D both stages resolve to off, so there is nothing to bound.
+        let stages = StageSessionAffinity::resolve(config);
+        for (pin, field) in [
+            (stages.prefill, "prefill_session_affinity_ttl_secs"),
+            (stages.decode, "decode_session_affinity_ttl_secs"),
+        ] {
+            require_pin_ttl(pin.mode, pin.ttl_secs, field)?;
         }
         if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
             return Err(ConfigError::InvalidValue {
@@ -824,6 +839,12 @@ impl ConfigValidator {
         }
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
+            if !config.moriio_peers.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--moriio-peer requires static vLLM P/D and cannot be used with IGW"
+                        .into(),
+                });
+            }
             return Ok(());
         }
 
@@ -887,14 +908,13 @@ impl ConfigValidator {
         // DP-aware routing is now automatically enabled when data_parallel_size > 1
         // and is compatible with service discovery
 
-        // MoRI-IO requires service discovery: ZMQ addresses are obtained via instance
-        // registration and are not available in direct URL mode.
-        if config.kv_connector == KvConnector::MoriIO && !has_vllm_discovery {
+        if !config.moriio_peers.is_empty() {
+            config
+                .static_moriio_peers()
+                .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+        } else if config.kv_connector == KvConnector::MoriIO && !has_vllm_discovery {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "MoRI-IO KV connector requires service discovery to be enabled \
-                         (ZMQ addresses are obtained via instance registration). Please \
-                        run with `--vllm-discovery-address ${address}`"
-                    .to_string(),
+                reason: "MoRI-IO KV connector requires service discovery or --moriio-peer for every static worker".into(),
             });
         }
 
@@ -1037,6 +1057,91 @@ fn strictly_increasing_usize(values: &[usize]) -> bool {
         && values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
+pub(crate) struct MoriioPeer {
+    pub mode: MoriIOTransferMode,
+    pub zmq: String,
+    pub tp: usize,
+}
+
+impl RouterConfig {
+    pub(crate) fn static_moriio_peers(
+        &self,
+    ) -> Result<std::collections::HashMap<&str, MoriioPeer>, String> {
+        let RoutingMode::VllmPrefillDecode {
+            prefill_urls,
+            decode_urls,
+            discovery_address: None,
+            ..
+        } = &self.mode
+        else {
+            return Err("--moriio-peer requires static vLLM P/D".into());
+        };
+        if self.kv_connector != KvConnector::MoriIO
+            || self.discovery.as_ref().is_some_and(|d| d.enabled)
+        {
+            return Err("--moriio-peer requires static --kv-connector moriio".into());
+        }
+        let mut peers = std::collections::HashMap::new();
+        let mut ports = std::collections::HashSet::new();
+        let mut transfer_mode = None;
+        for spec in &self.moriio_peers {
+            let invalid = || {
+                format!("Invalid --moriio-peer {spec}, expected URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP")
+            };
+            let (url, raw) = spec.split_once('=').ok_or_else(invalid)?;
+            let mut args = raw.split(',');
+            let mode = args
+                .next()
+                .and_then(MoriIOTransferMode::parse)
+                .ok_or_else(invalid)?;
+            if transfer_mode.replace(mode).is_some_and(|old| old != mode) {
+                return Err(
+                    "All static MoRI-IO peers must use the same mode (READ or WRITE)".into(),
+                );
+            }
+            let ip = args
+                .next()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .ok_or_else(invalid)?;
+            let mut number = || {
+                args.next()
+                    .and_then(|v| v.parse::<std::num::NonZeroU16>().ok())
+                    .ok_or_else(invalid)
+            };
+            let handshake = number()?;
+            let notify = number()?;
+            let tp = number()?.get() as usize;
+            if ip.is_unspecified()
+                || ip.is_multicast()
+                || args.next().is_some()
+                || !ports.insert((ip, handshake))
+                || !ports.insert((ip, notify))
+            {
+                return Err(invalid());
+            }
+            let zmq = format!("host:{ip},handshake:{handshake},notify:{notify}");
+            if peers.insert(url, MoriioPeer { mode, zmq, tp }).is_some() {
+                return Err(format!("Duplicate MoRI-IO peer {url}"));
+            }
+        }
+        let workers: std::collections::HashSet<_> = prefill_urls
+            .iter()
+            .map(|p| &p.0)
+            .chain(decode_urls)
+            .map(|url| crate::backend::strip_dp_suffix(url))
+            .collect();
+        for url in &workers {
+            if !peers.contains_key(url) {
+                return Err(format!("Missing --moriio-peer for {url}"));
+            }
+        }
+        if peers.len() != workers.len() {
+            return Err("Unexpected MoRI-IO peer outside the static worker pool".into());
+        }
+        Ok(peers)
+    }
+}
+
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1068,6 +1173,54 @@ mod tests {
             config.session_affinity_ttl_secs = ttl;
             assert!(ConfigValidator::validate(&config).is_err());
         }
+
+        config.session_affinity = SessionAffinityMode::Off;
+        config.session_affinity_ttl_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        // Outside P/D the stage flags are ignored, so they are not checked.
+        config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
+        config.decode_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn stage_session_affinity_ttl_inherits_and_is_bounded() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        config.session_affinity_ttl_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_ok());
+
+        config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.prefill_session_affinity_ttl_secs = Some(60);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.decode_session_affinity = Some(SessionAffinityMode::Hard);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.decode_session_affinity_ttl_secs = Some(60);
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.prefill_session_affinity = None;
+        config.decode_session_affinity = None;
+        config.prefill_session_affinity_ttl_secs = None;
+        config.decode_session_affinity_ttl_secs = None;
+
+        // Both stages inherit `session_affinity` and its TTL.
+        config.session_affinity = SessionAffinityMode::Hard;
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.prefill_session_affinity_ttl_secs = Some(0);
+        assert!(ConfigValidator::validate(&config).is_err());
+        config.prefill_session_affinity_ttl_secs = None;
+        config.decode_session_affinity_ttl_secs = Some(0);
+        assert!(ConfigValidator::validate(&config).is_err());
     }
 
     #[test]
@@ -1704,6 +1857,57 @@ mod tests {
                 .to_string()
                 .contains("MoRI-IO KV connector requires service discovery"));
         }
+    }
+
+    #[test]
+    fn static_moriio_peers_are_rejected_in_igw_mode() {
+        let mut cfg = RouterConfig {
+            enable_igw: true,
+            ..RouterConfig::default()
+        };
+        ConfigValidator::validate(&cfg).unwrap();
+        cfg.moriio_peers = vec!["http://p:8000=WRITE,127.0.0.1,9300,9500,1".into()];
+        for connector in [KvConnector::Nixl, KvConnector::MoriIO] {
+            cfg.kv_connector = connector;
+            let error = ConfigValidator::validate(&cfg).unwrap_err();
+            assert!(error.to_string().contains("--moriio-peer"));
+        }
+    }
+
+    #[test]
+    fn static_moriio_requires_matching_modes_and_exact_coverage() {
+        let mut cfg = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8001".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::RoundRobin,
+        );
+        cfg.kv_connector = KvConnector::MoriIO;
+        let p = "http://p:8000=WRITE,127.0.0.1,9300,9500,1";
+        let d = "http://d:8001=WRITE,127.0.0.1,9301,9501,1";
+        for bad in [
+            vec![],
+            vec![p],
+            vec![p, p],
+            vec![p, "http://d:8001=READ,127.0.0.1,9301,9501,1"],
+            vec![p, "http://d:8001=BAD,127.0.0.1,9301,9501,1"],
+            vec![p, d, "http://other:8001=WRITE,127.0.0.1,9302,9502,1"],
+            vec![p, d, d],
+            vec![p, "http://d:8001=WRITE,127.0.0.1,9300,9501,1"],
+            vec![p, "http://d:8001=WRITE,127.0.0.1,9301,9501,0"],
+            vec![p, "http://d:8001=WRITE,0.0.0.0,9301,9501,1"],
+        ] {
+            cfg.moriio_peers = bad.into_iter().map(str::to_owned).collect();
+            assert!(ConfigValidator::validate(&cfg).is_err());
+        }
+        cfg.moriio_peers = vec![p.into(), d.into()];
+        ConfigValidator::validate(&cfg).unwrap();
+        cfg.kv_connector = KvConnector::Nixl;
+        assert!(ConfigValidator::validate(&cfg).is_err());
     }
 
     #[test]

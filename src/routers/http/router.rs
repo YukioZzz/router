@@ -7,6 +7,7 @@ use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
 };
+use crate::backend::sse::{sse_forward_channel, HandOff, SseForward};
 use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
@@ -30,8 +31,9 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::KvRequestTokens;
 use crate::policies::{
-    kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
-    ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
+    cache_aware_policy, kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot,
+    LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry, PreparedCacheSelection,
+    QualifiedKvInput, RequestHeaders,
 };
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
@@ -44,10 +46,14 @@ use crate::protocols::spec::{
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
     ResponsesRequest,
 };
-use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::request_identity::{
+    read_nonempty_header, resolve_affinity_identity, scoped_program_id, IdentityFields,
+    IdentitySource, StableIdentity, GENERIC_SESSION_HEADER, MAX_IDENTITY_COMPONENT_BYTES,
+};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
+use crate::session_affinity::{pin_key, PinRequest, SessionAffinity};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;
 use axum::{
@@ -62,84 +68,14 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn, Instrument, Span};
-
-/// Number of upstream body chunks the Router is willing to hold on behalf of a
-/// client that is not reading.
-///
-/// The forwarding task hands bytes over one chunk at a time, so this queue is
-/// the only Router-owned buffer on a streaming response. When it is unbounded
-/// the task pulls from the worker as fast as the worker produces, no matter how
-/// fast the client reads, and a stalled reader turns into unbounded memory.
-///
-/// This bounds the number of held chunks, not bytes: Router-owned memory on a
-/// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
-/// socket buffers, and nothing here caps how large a single upstream chunk can
-/// be. Size it as a queue depth, not as an RSS ceiling.
-const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
-
-/// The forwarding outcome, shared by the producer and the response body.
-///
-/// The forwarder can be parked on a full queue when the worker's stream fails,
-/// and it must not wait for a slot: the request is over, so its accounting has
-/// to finish. Recording the failure in a slot that never blocks lets the
-/// forwarder end immediately while the body still reports a truncated stream
-/// rather than a clean end of body. The body reads the slot only once the queue
-/// is drained, so the frames already handed over still reach the client first.
-/// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
-/// the body, which does not have a separate waker for this slot.
-struct SseForwardState {
-    terminal: Mutex<Option<String>>,
-    route: String,
-    stop_recorded: AtomicBool,
-}
-
-impl SseForwardState {
-    fn set_error(&self, message: String) {
-        let mut slot = self.terminal.lock();
-        if slot.is_none() {
-            *slot = Some(message);
-        }
-    }
-
-    fn take_error(&self) -> Option<String> {
-        self.terminal.lock().take()
-    }
-
-    fn record_stop(&self, reason: &'static str) {
-        if !self.stop_recorded.swap(true, Ordering::Relaxed) {
-            RouterMetrics::record_sse_forward_stop(&self.route, reason);
-        }
-    }
-}
-
-/// Result of handing a frame to the downstream response body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandOff {
-    Sent,
-    ClientGone,
-    StallTimeout,
-}
-
-/// Hand-off from a forwarding task to the body of a streaming response: data
-/// goes through the bounded queue, the terminal error goes around it.
-pub(crate) struct SseForward {
-    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    /// Maximum wait for capacity on each hand-off, independent of stream age.
-    /// This does not replace the HTTP client's upstream request timeout.
-    stall_timeout: Duration,
-    worker: String,
-    bytes_enqueued: AtomicU64,
-}
 
 impl SseForward {
     // Detached producers must release the traffic guard even if the worker
@@ -156,140 +92,12 @@ impl SseForward {
         tokio::select! {
             biased;
             chunk = stream.next() => chunk,
-            _ = self.tx.closed() => {
+            _ = self.closed() => {
                 *succeeded = false;
                 None
             }
         }
     }
-
-    /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
-    /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
-    pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
-        let len = chunk.len();
-        self.wait_for_capacity(async { self.tx.send(chunk).await.is_ok() }, len)
-            .await
-    }
-
-    pub(crate) async fn send_with_output(
-        &self,
-        chunk: bytes::Bytes,
-        output_frame: Option<&mut OutputFrameProducer>,
-        has_output: bool,
-    ) -> HandOff {
-        match output_frame {
-            Some(frame) => {
-                let len = chunk.len();
-                // Cancelling mid-reservation leaves the output marker unpublished.
-                self.wait_for_capacity(frame.send_bounded(&self.tx, chunk, has_output), len)
-                    .await
-            }
-            None => self.send(chunk).await,
-        }
-    }
-
-    async fn wait_for_capacity(&self, send: impl Future<Output = bool>, len: usize) -> HandOff {
-        tokio::select! {
-            // Prefer a ready send (or receiver closure) when the timer and the
-            // channel both become ready before the task is polled again.
-            biased;
-            sent = send => self.record_send(sent, len),
-            _ = tokio::time::sleep(self.stall_timeout) => self.expire(),
-        }
-    }
-
-    fn record_send(&self, sent: bool, len: usize) -> HandOff {
-        if sent {
-            self.bytes_enqueued.fetch_add(len as u64, Ordering::Relaxed);
-            HandOff::Sent
-        } else {
-            self.state.record_stop("client_gone");
-            HandOff::ClientGone
-        }
-    }
-
-    /// Records the error without waiting for capacity. The caller must then
-    /// return and drop this forwarder so the body wakes to read the error.
-    pub(crate) fn fail(&self, message: String) {
-        self.state.set_error(message);
-    }
-
-    fn expire(&self) -> HandOff {
-        self.state.record_stop("stall_timeout");
-        warn!(
-            worker = %self.worker,
-            route = %self.state.route,
-            bytes_enqueued = self.bytes_enqueued.load(Ordering::Relaxed),
-            stall_timeout_secs = self.stall_timeout.as_secs_f64(),
-            "SSE forwarding stopped while waiting for downstream capacity",
-        );
-        self.fail("Stream error: downstream queue stalled past the hand-off timeout".to_string());
-        HandOff::StallTimeout
-    }
-}
-
-/// Body of a forwarded streaming response: every frame the worker produced,
-/// then the error that ended it, if there was one.
-pub(crate) struct SseForwardBody {
-    rx: ReceiverStream<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    read_terminal: bool,
-}
-
-impl Stream for SseForwardBody {
-    type Item = Result<bytes::Bytes, String>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.rx).poll_next(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
-            // The queue is drained, which is the first moment the client can be
-            // told the stream failed without losing frames it is owed.
-            Poll::Ready(None) if !this.read_terminal => {
-                this.read_terminal = true;
-                Poll::Ready(this.state.take_error().map(Err))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl Drop for SseForwardBody {
-    fn drop(&mut self) {
-        let rx = self.rx.as_ref();
-        // The HTTP server may drop a fully delivered body without polling EOF.
-        if !self.read_terminal && (!rx.is_closed() || !rx.is_empty()) {
-            self.state.record_stop("client_gone");
-        }
-    }
-}
-
-pub(crate) fn sse_forward_channel(
-    stall_timeout: Duration,
-    worker: &str,
-    route: &str,
-) -> (SseForward, SseForwardBody) {
-    let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
-    let state = Arc::new(SseForwardState {
-        terminal: Mutex::new(None),
-        route: route.to_owned(),
-        stop_recorded: AtomicBool::new(false),
-    });
-    (
-        SseForward {
-            tx,
-            state: state.clone(),
-            stall_timeout,
-            worker: worker.to_owned(),
-            bytes_enqueued: AtomicU64::new(0),
-        },
-        SseForwardBody {
-            rx: ReceiverStream::new(rx),
-            state,
-            read_terminal: false,
-        },
-    )
 }
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
@@ -548,6 +356,35 @@ struct TypedDispatch<'a> {
     traffic: Option<UserTraffic>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct SessionKeys {
+    pub(super) key: String,
+    pub(super) parent: Option<String>,
+}
+
+impl SessionKeys {
+    pub(super) fn new(identity: &StableIdentity, model: &str, headers: Option<&HeaderMap>) -> Self {
+        let key_for = |id: &str| pin_key(identity.source.as_str(), id, model);
+        let parent = headers.and_then(|headers| {
+            let id = read_nonempty_header(headers, "x-dynamo-parent-session-id").ok()??;
+            let child = read_nonempty_header(headers, GENERIC_SESSION_HEADER).ok()??;
+            if identity.source != IdentitySource::FrameworkHeader
+                || identity.agent_id.is_some()
+                || identity.session_id.as_deref() != Some(&child)
+                || id == child
+            {
+                return None;
+            }
+            let program = scoped_program_id(&id, None);
+            (program.len() <= MAX_IDENTITY_COMPONENT_BYTES).then(|| key_for(&program))
+        });
+        Self {
+            key: key_for(&identity.program_id),
+            parent,
+        }
+    }
+}
+
 struct SelectedWorker {
     worker: Arc<dyn Worker>,
     kv_receipt: Option<ObservedKvSelection>,
@@ -683,6 +520,67 @@ fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
         .collect()
 }
 
+/// What a policy without its own request state may read about one request.
+struct PolicyInputs<'a> {
+    text: Option<&'a str>,
+    headers: Option<&'a RequestHeaders>,
+    tokens: KvRequestTokens<'a>,
+    model_id: Option<&'a str>,
+    lora_name: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+}
+
+impl PolicyInputs<'_> {
+    fn pick(&self, policy: &dyn LoadBalancingPolicy, workers: &[Arc<dyn Worker>]) -> Option<usize> {
+        match cache_aware_policy(policy) {
+            Some(cache) => cache.select_worker_with_inputs(
+                workers,
+                self.tokens,
+                self.model_id,
+                self.lora_name,
+                self.cache_salt,
+                "regular",
+            ),
+            None => policy.select_worker_with_headers(workers, self.text, self.headers),
+        }
+    }
+
+    /// [`Self::pick`] among the workers whose URL is not in `excluded`.
+    fn pick_excluding(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+    ) -> Option<usize> {
+        if excluded.is_empty() {
+            return self.pick(policy, workers);
+        }
+        let (indices, subset): (Vec<_>, Vec<_>) = workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| !excluded.iter().any(|url| url == worker.url()))
+            .map(|(idx, worker)| (idx, Arc::clone(worker)))
+            .unzip();
+        let chosen = self.pick(policy, &subset)?;
+        indices.get(chosen).copied()
+    }
+
+    /// The prefix selection `policy` would record on `worker`.
+    fn prompt_for(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<PreparedCacheSelection> {
+        cache_aware_policy(policy)?.prepare_selection(
+            std::slice::from_ref(worker),
+            self.tokens,
+            self.model_id,
+            self.lora_name,
+            self.cache_salt,
+        )
+    }
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -746,7 +644,10 @@ impl Router {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
         }
-        .with_worker_auth(worker_auth.clone());
+        .with_worker_auth(worker_auth.clone())
+        .with_sse_stall_timeout(Duration::from_secs(
+            ctx.router_config.sse_forward_stall_timeout_secs,
+        ));
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
             Self::wait_for_healthy_workers_with_auth(
@@ -2040,113 +1941,37 @@ impl Router {
         supervisor.cache_eligible_workers(workers, model)
     }
 
-    /// First pick for the session module. An excluded URL is a failed retry
-    /// target: skip it here, and leave the stored pin where it is.
-    #[allow(clippy::too_many_arguments)]
-    fn affinity_first_pick(
-        policy: &dyn LoadBalancingPolicy,
-        available: &[Arc<dyn Worker>],
-        excluded: &[String],
-        counts: Option<&crate::session_affinity::SessionCounts>,
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-    ) -> Option<usize> {
-        // Same rule as kv_aware: once every healthy worker has failed this
-        // request, retry them all instead of returning no worker.
-        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
-            .iter()
-            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
-        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
-        if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
-            let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
-                .collect();
-            return policy.select_by_loads(available, &loads);
-        }
-        if excluded.is_empty() {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                return cache.select_worker_with_inputs(
-                    available, token_ids, model_id, lora_name, cache_salt, "regular",
-                );
-            }
-            return policy.select_worker_with_headers(available, text, headers);
-        }
-        let candidates: Vec<usize> = available
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| allowed(worker.url()))
-            .map(|(idx, _)| idx)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let subset: Vec<Arc<dyn Worker>> = candidates
-            .iter()
-            .map(|&idx| Arc::clone(&available[idx]))
-            .collect();
-        let chosen = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                &subset, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(&subset, text, headers)?
-        };
-        candidates.get(chosen).copied()
+    /// The session pin in front of `policy`, if there is one.
+    fn session_pin(&self, policy: &dyn LoadBalancingPolicy) -> Option<&SessionAffinity> {
+        self.policy_registry
+            .session_affinity_ref()
+            .for_policy(policy.name())
     }
 
-    /// Hard session pin in front of `policy`, shared by the typed and
-    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
-    /// still records the prompt on the pinned worker.
-    #[allow(clippy::too_many_arguments)]
-    fn select_with_session_affinity(
-        affinity: &crate::session_affinity::SessionAffinity,
+    /// Route one request through the session pin in front of `policy`, for the
+    /// typed and the transparent path.
+    fn select_pinned(
+        pin: &SessionAffinity,
         policy: &dyn LoadBalancingPolicy,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
+        inputs: &PolicyInputs<'_>,
     ) -> Option<Arc<dyn Worker>> {
-        let (idx, outcome) = affinity.route(
-            session_key,
-            available,
-            excluded,
-            policy.ranks_by_load(),
-            |counts| {
-                Self::affinity_first_pick(
-                    policy, available, excluded, counts, text, headers, token_ids, model_id,
-                    lora_name, cache_salt,
-                )
+        let (idx, _) = pin.select_with_parent(
+            policy,
+            session_key.and_then(|keys| keys.parent.as_deref()),
+            PinRequest {
+                key: session_key.map(|keys| keys.key.as_str()),
+                registered: available,
+                candidates: available,
+                excluded,
+                stage: "regular",
             },
+            |excluded| inputs.pick_excluding(policy, available, excluded),
+            |worker| inputs.prompt_for(policy, worker).map(Cow::Owned),
         )?;
-        let worker = available.get(idx)?.clone();
-        if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
-            }
-            worker.record_processed_policy_decision(policy.name());
-        }
-        Some(worker)
+        available.get(idx).cloned()
     }
 
     /// Select worker for a specific model considering circuit breaker state.
@@ -2168,7 +1993,7 @@ impl Router {
         affinity_key: Option<&AffinityKey>,
         body_session_key: Option<&str>,
         excluded_workers: &[String],
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
@@ -2180,21 +2005,23 @@ impl Router {
         let request_headers =
             Self::apply_session_key(Self::headers_to_request_headers(headers), body_session_key);
 
-        let affinity = self.policy_registry.session_affinity();
-        if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
-            let worker = Self::select_with_session_affinity(
-                &affinity,
+        let inputs = PolicyInputs {
+            text,
+            headers: request_headers.as_ref(),
+            tokens: token_ids,
+            model_id,
+            lora_name,
+            cache_salt,
+        };
+
+        if let Some(pin) = self.session_pin(policy.as_ref()) {
+            let worker = Self::select_pinned(
+                pin,
                 policy.as_ref(),
                 session_key,
                 available,
                 excluded_workers,
-                text,
-                request_headers.as_ref(),
-                token_ids,
-                model_id,
-                lora_name,
-                cache_salt,
+                &inputs,
             )?;
             return Some(SelectedWorker {
                 worker,
@@ -2224,16 +2051,7 @@ impl Router {
             });
         }
 
-        let idx = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
-        };
+        let idx = inputs.pick(policy.as_ref(), available)?;
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
@@ -2482,8 +2300,7 @@ impl Router {
         let request_policy = self.policy_for_model(model_id);
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some()
             && kv_aware_ops(request_policy.as_ref()).is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(request_policy.name());
+        let wants_session_key = self.session_pin(request_policy.as_ref()).is_some();
         let affinity_identity = (wants_kv_key || wants_session_key)
             .then(|| {
                 resolve_affinity_identity(headers, typed_req.affinity_identity())
@@ -2494,13 +2311,7 @@ impl Router {
         let session_key = affinity_identity
             .as_ref()
             .filter(|_| wants_session_key)
-            .map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    model_id.unwrap_or(""),
-                )
-            });
+            .map(|identity| SessionKeys::new(identity, model_id.unwrap_or(""), headers));
         let affinity_key = affinity_identity.filter(|_| wants_kv_key).map(|identity| {
             AffinityKey::from_identity(
                 identity,
@@ -2688,7 +2499,7 @@ impl Router {
                         affinity_key.as_ref(),
                         typed_req.session_affinity_key(),
                         &excluded_workers,
-                        session_key.as_deref(),
+                        session_key.as_ref(),
                     )
                 };
                 let SelectedWorker { worker, kv_receipt } = match selected_worker {
@@ -2741,18 +2552,22 @@ impl Router {
                     .instrument(dispatch_span)
                     .await;
 
-                // Client errors (4xx) are not worker failures - only server errors (5xx)
-                // should count against the circuit breaker.
                 let status = response.status();
-                let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
+                // A schema or parser mismatch is specific to this request. Leave
+                // the circuit unchanged, including any prior transport failures.
+                let mismatch = status == StatusCode::BAD_GATEWAY
+                    && response.extensions()
+                        .get::<crate::backend::grpc::ChatCapabilityMismatch>()
+                        .is_some();
+                if !mismatch {
+                    let was_available = worker.is_available();
+                    worker.record_outcome(status.is_success() || status.is_client_error());
+                    if was_available != worker.is_available() {
+                        self.worker_registry.notify_worker_state_change();
+                    }
                 }
                 if is_retryable_status(status)
-                    && (kv_ops.is_some()
-                        || (self.policy_registry.session_affinity().is_enabled()
-                            && crate::session_affinity::SessionAffinity::applies(policy.name())))
+                    && (kv_ops.is_some() || self.session_pin(policy.as_ref()).is_some())
                 {
                     failed_workers.lock().push(worker.url().to_string());
                 }
@@ -4274,9 +4089,8 @@ impl RouterTrait for Router {
         // One parse serves whichever key this request's policy uses: the
         // kv_aware binding or the session pin.
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some() && kv_ops.is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name());
-        let affinity_identity = (wants_kv_key || wants_session_key)
+        let session_pin = self.session_pin(policy.as_ref());
+        let affinity_identity = (wants_kv_key || session_pin.is_some())
             .then(|| {
                 resolve_affinity_identity(headers, IdentityFields::from_body(&body))
                     .ok()
@@ -4364,29 +4178,25 @@ impl RouterTrait for Router {
                     });
                     SelectedWorker { worker, kv_receipt }
                 })
-        } else if self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
-            let session_key = affinity_identity.as_ref().map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    routing_model.unwrap_or(""),
-                )
-            });
+        } else if let Some(pin) = session_pin {
+            let session_key = affinity_identity
+                .as_ref()
+                .map(|identity| SessionKeys::new(identity, routing_model.unwrap_or(""), headers));
             let request_headers = Self::headers_to_request_headers(headers);
-            Self::select_with_session_affinity(
-                &self.policy_registry.session_affinity(),
+            Self::select_pinned(
+                pin,
                 policy.as_ref(),
-                session_key.as_deref(),
+                session_key.as_ref(),
                 &workers,
                 &[],
-                request_text.as_deref(),
-                request_headers.as_ref(),
-                request_tokens,
-                model_id,
-                lora_name,
-                cache_salt,
+                &PolicyInputs {
+                    text: request_text.as_deref(),
+                    headers: request_headers.as_ref(),
+                    tokens: request_tokens,
+                    model_id,
+                    lora_name,
+                    cache_salt,
+                },
             )
             .map(|worker| SelectedWorker {
                 worker,
@@ -4799,124 +4609,13 @@ mod tests {
 
     use super::*;
     use crate::backend::outcome::EngineUsage;
+    use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS;
     use crate::kv_index::KvRoutePrediction;
     use crate::policies::kv_aware_policy;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
     use tokio_stream::wrappers::UnboundedReceiverStream;
-
-    /// A delayed upstream and a continuously reading client may outlive the
-    /// per-hand-off budget. Only an individual wait for capacity may expire.
-    #[tokio::test]
-    async fn sse_forward_slow_reader_outlives_the_stall_budget() {
-        let budget = Duration::from_millis(500);
-        let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
-        let start = tokio::time::Instant::now();
-        tokio::time::sleep(budget + Duration::from_millis(100)).await;
-        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"a")).await,
-                HandOff::Sent
-            );
-        }
-        let producer = async move {
-            for _ in 0..24 {
-                assert_eq!(
-                    forward.send(bytes::Bytes::from_static(b"b")).await,
-                    HandOff::Sent
-                );
-            }
-        };
-        let consumer = async move {
-            let mut received = Vec::new();
-            while let Some(chunk) = body.next().await {
-                received.extend_from_slice(&chunk.expect("a reading client was timed out"));
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            received
-        };
-        let (_, received) = tokio::join!(producer, consumer);
-        assert!(start.elapsed() > budget * 2);
-        assert_eq!(
-            received,
-            [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
-        );
-    }
-
-    #[tokio::test]
-    async fn sse_forward_distinguishes_disconnect_from_stall() {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _metrics = metrics::set_default_local_recorder(&recorder);
-        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
-        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"a")).await,
-                HandOff::Sent
-            );
-        }
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"b")).await,
-            HandOff::StallTimeout
-        );
-        drop(forward);
-        let frames: Vec<_> = body.collect().await;
-        assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
-        assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
-        assert!(frames
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap_err()
-            .contains("hand-off timeout"));
-
-        let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
-        drop(body);
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::ClientGone
-        );
-        assert!(forward.state.take_error().is_none());
-        let rendered = handle.render();
-        assert!(rendered.contains(
-            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
-        ));
-        assert!(rendered.contains(
-            "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
-        ));
-    }
-
-    #[tokio::test]
-    async fn sse_forward_timeout_does_not_publish_output_marker() {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let _metrics = metrics::set_default_local_recorder(&recorder);
-        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
-        for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"metadata")).await,
-                HandOff::Sent
-            );
-        }
-        let (mut producer, _consumer) = output_frame_tracking();
-        assert_eq!(
-            forward
-                .send_with_output(
-                    bytes::Bytes::from_static(b"output"),
-                    Some(&mut producer),
-                    true
-                )
-                .await,
-            HandOff::StallTimeout
-        );
-        assert_eq!(producer.first_output_frame_index(), 0);
-        // The queue is still full when the response is dropped after a stall.
-        drop(Response::new(Body::from_stream(body)).into_body());
-        let rendered = handle.render();
-        assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
-        assert!(!rendered.contains("reason=\"client_gone\""));
-    }
 
     #[tokio::test]
     async fn non_kv_policy_does_not_probe_model_metadata_on_worker_add() {
@@ -9041,14 +8740,15 @@ mod tests {
             emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
             HandOff::Sent
         );
-        assert!(
-            producer
-                .send_bounded(
-                    &forward.tx,
+        assert_eq!(
+            forward
+                .send_with_output(
                     bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                    Some(&mut producer),
                     true
                 )
-                .await
+                .await,
+            HandOff::Sent
         );
         let response = hold_request_load_with_output_frame(
             Response::new(Body::from_stream(body_stream)),
@@ -10284,10 +9984,11 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
-        assert!(ctx.policy_registry.session_affinity().is_enabled());
-        assert!(!crate::session_affinity::SessionAffinity::applies(
-            ctx.policy_registry.get_default_policy().name()
-        ));
+        let pin = ctx.policy_registry.session_affinity();
+        assert!(pin.is_enabled());
+        assert!(pin
+            .for_policy(ctx.policy_registry.get_default_policy().name())
+            .is_none());
 
         let openai = RouterConfig {
             mode: RoutingMode::OpenAI {
@@ -10314,6 +10015,56 @@ mod tests {
         };
         let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
         assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(ctx.policy_registry.stage_pins().prefill.is_enabled());
+        assert!(ctx.policy_registry.stage_pins().decode.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn least_load_inherits_a_parent_pin_on_both_http_paths() {
+        let (a, _, server_a) = spawn_chat_worker(StatusCode::OK).await;
+        let (b, _, server_b) = spawn_chat_worker(StatusCode::OK).await;
+        let (router, ctx) = start_router(
+            crate::config::RouterConfig {
+                policy: crate::config::PolicyConfig::LeastLoad,
+                ..hard_round_robin_config()
+            },
+            vec![a.clone(), b.clone()],
+        )
+        .await;
+        let request = chat_request();
+        let path = "/v1/chat/completions";
+        for typed in [true, false] {
+            for (session, expected) in [("parent", [0, 1]), ("child", [0, 2]), ("sibling", [1, 2])]
+            {
+                let mut headers = session_header(session);
+                if session != "parent" {
+                    headers.insert("x-dynamo-parent-session-id", "parent".parse().unwrap());
+                }
+                let response = if typed {
+                    router
+                        .route_typed_request(Some(&headers), &request, path, None)
+                        .await
+                } else {
+                    router
+                        .route_transparent(
+                            Some(&headers),
+                            path,
+                            &Method::POST,
+                            serde_json::to_value(&request).unwrap(),
+                        )
+                        .await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut counts = [pins_on(&router, &ctx, &a), pins_on(&router, &ctx, &b)];
+                counts.sort();
+                assert_eq!(counts, expected);
+            }
+            for session in ["parent", "child", "sibling"] {
+                ctx.policy_registry.finish_session(session);
+            }
+        }
+        server_a.abort();
+        server_b.abort();
     }
 
     #[tokio::test]
@@ -10445,18 +10196,23 @@ mod tests {
         }
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let pick = |key: &str, ids: &[u32]| {
-            Router::select_with_session_affinity(
-                &affinity,
+            Router::select_pinned(
+                affinity.for_policy(policy.name()).unwrap(),
                 &policy,
-                Some(key),
+                Some(&SessionKeys {
+                    key: key.into(),
+                    parent: None,
+                }),
                 &workers,
                 &[],
-                None,
-                None,
-                KvRequestTokens::Shared(Some(ids)),
-                Some("m"),
-                None,
-                None,
+                &PolicyInputs {
+                    text: None,
+                    headers: None,
+                    tokens: KvRequestTokens::Shared(Some(ids)),
+                    model_id: Some("m"),
+                    lora_name: None,
+                    cache_salt: None,
+                },
             )
             .unwrap()
             .url()
@@ -10480,6 +10236,8 @@ mod tests {
             line.starts_with("vllm_router_policy_decisions_total{")
                 && line.contains(r#"worker="unregistered""#)
         }));
+        assert!(scrape.lines().any(|line| line
+            == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#));
         // The other worker is idle: only the second turn's recorded prefix
         // sends a new session that shares it to the pinned worker.
         workers
